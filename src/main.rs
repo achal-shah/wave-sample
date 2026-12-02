@@ -2,69 +2,114 @@ use std::fs;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::time::{Instant};
-use wavegen::{PeriodicFunction, wf};
 
 const RESULTS_HTML: &str = include_str!("../results.html");
-const SAMPLE_RATE: f64 = 32_000.0_f64;
+const SAMPLE_RATE: f64 = 500_000.0_f64;
 const FREQUENCY: f64 = 2000.0_f64;
-const AMPLITUDE: f64 = 0.5_f64;
-const NUM_SAMPLES: usize = 400;
+const TOTAL_TIME: f64 = 2.0_f64; // seconds
+const NUM_SAMPLES: usize = (SAMPLE_RATE * TOTAL_TIME) as usize;
 const TIME_SCALE_MS: f64 = NUM_SAMPLES as f64 / SAMPLE_RATE * 1000.0;
+const WELD_ACTIVE_START: f64 = 0.05; // seconds
+const WELD_ACTIVE_END: f64 = 1.95; // seconds
 
-struct RCintegrator {
+struct RogowskiCoil {
+    mutual_inductance: f64,
+    prev_current: f64,
+    dt: f64,
+}
+
+impl RogowskiCoil {
+    fn new(sensitivity_mv_per_ka: f64, rated_frequency: f64, sampling_frequency: f64) -> Self {
+        Self {
+            mutual_inductance: (sensitivity_mv_per_ka * 1e-6) / (2.0 * std::f64::consts::PI * rated_frequency),
+            prev_current: 0.0,
+            dt: 1.0 / sampling_frequency,
+        }
+    }
+
+    // This results a voltage output that is proportional to the rate of change of current (di/dt) through the Rogowski coil.
+    fn update(&mut self, current: f64) -> f64 {
+        let di_dt = (current - self.prev_current) / self.dt;
+        let voltage = self.mutual_inductance * di_dt;
+        self.prev_current = current;
+        voltage
+    }
+}
+
+struct UnipolarIntegrator {
     v_out: f64,
     dt: f64,
     r_in: f64,
     r_f: f64,
-    c_f: f64
+    c_f: f64,
+    v_rail: f64,
 }
 
-impl RCintegrator {
-    fn new(sample_rate: f64, r_in: f64, r_f: f64, c_f: f64) -> Self {
+impl UnipolarIntegrator {
+    fn new(sample_rate: f64, r_in: f64, r_f: f64, c_f: f64, v_supply: f64) -> Self {
         Self {
             v_out: 0.0,
             dt: 1.0 / sample_rate,
             r_in,
             r_f,
-            c_f
+            c_f,
+            v_rail: v_supply - 0.1, // Slightly below supply voltage to avoid saturation
         }
     }
 
     fn update(&mut self, v_in: f64) -> f64 {
-        let i_in = v_in / self.r_in;
+        // Negative coil spikes pump current into Cf (+dv/dt); positive spikes are
+        // clamped near 0V by the single-supply op-amp's ground rail / input protection
+        let i_in = if v_in < 0.0 { v_in / self.r_in } else { 0.0 };
         let i_f = self.v_out / self.r_f;
         let i_c = i_in + i_f;
         let dv_dt = -i_c / self.c_f;
         self.v_out += dv_dt * self.dt;
+
+        // Clamp the output voltage to the rail voltage
+        // Unipolar output cannot go below 0V GND
+        self.v_out = self.v_out.clamp(0.0, self.v_rail);
+
         self.v_out
     }
 }
 
-fn main() {
-    let pulse = PeriodicFunction::custom(
-        move |t| {
-            let phase = (t * FREQUENCY as f32) % 1.0;
-            if phase < 0.1 {
-                AMPLITUDE as f32
-            // } else if phase < 0.2 {
-            //     -AMPLITUDE as f32
-            } else {
-                0.0
-            }
-        });
-    let waveform = wf!(f64, SAMPLE_RATE as f32, pulse);
+// Generates a 2 kHz, 5% duty cycle weld current pulse train with finite rise/fall time
+fn generate_weld_current(t: f64, weld_active: bool, peak_amps: f64) -> f64 {
+    if !weld_active {
+        return 0.0;
+    }
+    let period = 1.0 / FREQUENCY;      // 500 µs
+    let pulse_width = period * 0.05;   // 25 µs (5% duty cycle)
+    let edge_time = 2.0e-6;            // 2 µs switching transition
+    let phase_time = t % period;
 
-    let samples: Vec<f64> = waveform.iter().take(NUM_SAMPLES).collect();
+    if phase_time < edge_time {
+        peak_amps * (phase_time / edge_time)
+    } else if phase_time < pulse_width {
+        peak_amps
+    } else if phase_time < pulse_width + edge_time {
+        peak_amps * (1.0 - (phase_time - pulse_width) / edge_time)
+    } else {
+        0.0
+    }
+}
+
+fn main() {
+    let mut coil = RogowskiCoil::new(20.0, 50.0, SAMPLE_RATE);
+    let mut integrator = UnipolarIntegrator::new(SAMPLE_RATE, 1_000.0, 33_000.0, 100e-9, 5.0);
+    let mut samples: Vec<f64> = Vec::with_capacity(NUM_SAMPLES);
+    for i in 0..NUM_SAMPLES {
+        let t = i as f64 / SAMPLE_RATE;
+        let weld_active = (WELD_ACTIVE_START..=WELD_ACTIVE_END).contains(&t); // Weld active between 5 ms and 40 ms
+        let current = generate_weld_current(t, weld_active, 1000.0); //
+        samples.push(coil.update(current));
+    }
 
     let mut integrated: Vec<f64> = Vec::with_capacity(samples.len());
-    let mut integral: f64 = 0.0;
-    let mut prev: f64 = 0.0;
-    let dt: f64 = 1.0/SAMPLE_RATE;
     let start = Instant::now();
     for val in &samples {
-        integral += ((*val + prev) / 2.0) * dt;
-        integrated.push(integral);
-        prev = *val;
+        integrated.push(integrator.update(*val));
     }
     let end = Instant::now();
     let duration = end.duration_since(start);
@@ -76,27 +121,9 @@ fn main() {
         let mut stream = stream.unwrap();
         handle_connection(&mut stream, &samples, &integrated);
     }
-
-    println!("Integrated samples: {:?}", &integrated[..1000]);
-    println!("Larget value of integrated samples: {}", integrated.iter().cloned().fold(f64::MIN, f64::max));
-    println!("Smallest value of integrated samples: {}", integrated.iter().cloned().fold(f64::MAX, f64::min));
-
-    println!("******************Now using RC integrator****************");
-    let mut rc_integrator = RCintegrator::new(SAMPLE_RATE, 10_000.0, 10_000.0, 10e-9);
-    let rc_integrated: Vec<f64> = samples
-        .iter()
-        .map(|&v| rc_integrator.update(v))
-        .collect();
-
-    let steady_state = &rc_integrated[400..];
-    println!("RC Integrated samples: {:?}", &steady_state[..1000]);
-    println!("Larget value of RC integrated samples: {}", steady_state.iter().cloned().fold(f64::MIN, f64::max));
-    println!("Smallest value of RC integrated samples: {}", steady_state.iter().cloned().fold(f64::MAX, f64::min));
 }
 
 fn handle_connection(mut stream: &std::net::TcpStream, data: &Vec<f64>, integrated: &Vec<f64>) {
-    println!("Data: {:?}", &data[..100]);
-    println!("Integrated: {:?}", &integrated[..100]);
     let buf_reader = BufReader::new(stream);
     let http_request: String = buf_reader
         .lines()
