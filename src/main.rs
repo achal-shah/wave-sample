@@ -30,7 +30,7 @@ impl RogowskiCoil {
     // This results a voltage output that is proportional to the rate of change of current (di/dt) through the Rogowski coil.
     fn update(&mut self, current: f64) -> f64 {
         let di_dt = (current - self.prev_current) / self.dt;
-        let voltage = self.mutual_inductance * di_dt;
+        let voltage = -self.mutual_inductance * di_dt;
         self.prev_current = current;
         voltage
     }
