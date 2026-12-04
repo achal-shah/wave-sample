@@ -4,13 +4,13 @@ use std::net::TcpListener;
 use std::time::{Instant};
 
 const RESULTS_HTML: &str = include_str!("../results.html");
-const SAMPLE_RATE: f64 = 500_000.0_f64;
+const SAMPLE_RATE: f64 = 40_000.0_f64;
 const FREQUENCY: f64 = 2000.0_f64;
-const TOTAL_TIME: f64 = 2.0_f64; // seconds
+const TOTAL_TIME: f64 = 0.5_f64; // seconds
 const NUM_SAMPLES: usize = (SAMPLE_RATE * TOTAL_TIME) as usize;
 const TIME_SCALE_MS: f64 = NUM_SAMPLES as f64 / SAMPLE_RATE * 1000.0;
 const WELD_ACTIVE_START: f64 = 0.05; // seconds
-const WELD_ACTIVE_END: f64 = 1.95; // seconds
+const WELD_ACTIVE_END: f64 = 0.45; // seconds
 
 struct RogowskiCoil {
     mutual_inductance: f64,
@@ -97,7 +97,7 @@ fn generate_weld_current(t: f64, weld_active: bool, peak_amps: f64) -> f64 {
 
 fn main() {
     let mut coil = RogowskiCoil::new(20.0, 50.0, SAMPLE_RATE);
-    let mut integrator = UnipolarIntegrator::new(SAMPLE_RATE, 1_000.0, 33_000.0, 100e-9, 5.0);
+    let mut integrator = UnipolarIntegrator::new(SAMPLE_RATE, 15_000.0, 100_000.0, 100e-9, 5.0);
     let mut samples: Vec<f64> = Vec::with_capacity(NUM_SAMPLES);
     for i in 0..NUM_SAMPLES {
         let t = i as f64 / SAMPLE_RATE;
