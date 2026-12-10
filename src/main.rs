@@ -4,13 +4,15 @@ use std::net::TcpListener;
 use std::time::{Instant};
 
 const RESULTS_HTML: &str = include_str!("../results.html");
-const SAMPLE_RATE: f64 = 40_000.0_f64;
+const SAMPLE_RATE: f64 = 1_000_000.0_f64;
 const FREQUENCY: f64 = 2000.0_f64;
-const TOTAL_TIME: f64 = 0.5_f64; // seconds
+const TOTAL_TIME: f64 = 0.005_f64; // seconds
 const NUM_SAMPLES: usize = (SAMPLE_RATE * TOTAL_TIME) as usize;
 const TIME_SCALE_MS: f64 = NUM_SAMPLES as f64 / SAMPLE_RATE * 1000.0;
-const WELD_ACTIVE_START: f64 = 0.05; // seconds
-const WELD_ACTIVE_END: f64 = 0.45; // seconds
+const WELD_ACTIVE_START: f64 = 0.0005; // seconds
+const WELD_ACTIVE_END: f64 = 0.0045; // seconds
+const PEAK_CURRENT: f64 = 1000.0; // Amps
+const DUTY_CYCLE: f64 = 0.4;
 
 struct RogowskiCoil {
     mutual_inductance: f64,
@@ -30,66 +32,78 @@ impl RogowskiCoil {
     // This results a voltage output that is proportional to the rate of change of current (di/dt) through the Rogowski coil.
     fn update(&mut self, current: f64) -> f64 {
         let di_dt = (current - self.prev_current) / self.dt;
-        let voltage = -self.mutual_inductance * di_dt;
+        let voltage = self.mutual_inductance * di_dt;
         self.prev_current = current;
         voltage
     }
 }
 
-struct UnipolarIntegrator {
-    v_out: f64,
-    dt: f64,
-    r_in: f64,
-    r_f: f64,
-    c_f: f64,
-    v_rail: f64,
+pub struct RogowskiDcEstimator {
+    alpha: f64,
+    dt_over_m: f64,
+    integrator: f64,
+    period_buf: Vec<f64>,
+    avg_buf: Vec<f64>,
+    idx: usize,
+    avg_sum: f64,
 }
 
-impl UnipolarIntegrator {
-    fn new(sample_rate: f64, r_in: f64, r_f: f64, c_f: f64, v_supply: f64) -> Self {
+impl RogowskiDcEstimator {
+    /// Creates a new estimator from physical parameters.
+    /// `max_droop`: fractional droop allowed per PWM period (e.g., 0.01 for 1%).
+    pub fn new(sample_rate_hz: f64, pwm_freq_hz: f64, mutual_inductance_h: f64, max_droop: f64) -> Self {
+        let samples_per_period = (sample_rate_hz / pwm_freq_hz).round() as usize;
+        let t_pwm = 1.0 / pwm_freq_hz;
+        let tau = t_pwm / max_droop;
+        let alpha = (-1.0 / (sample_rate_hz * tau)).exp();
+
         Self {
-            v_out: 0.0,
-            dt: 1.0 / sample_rate,
-            r_in,
-            r_f,
-            c_f,
-            v_rail: v_supply - 0.1, // Slightly below supply voltage to avoid saturation
+            alpha,
+            dt_over_m: (1.0 / sample_rate_hz) / mutual_inductance_h,
+            integrator: 0.0,
+            period_buf: vec![0.0; samples_per_period],
+            avg_buf: vec![0.0; samples_per_period],
+            idx: 0,
+            avg_sum: 0.0,
         }
     }
 
-    fn update(&mut self, v_in: f64) -> f64 {
-        // Negative coil spikes pump current into Cf (+dv/dt); positive spikes are
-        // clamped near 0V by the single-supply op-amp's ground rail / input protection
-        let i_in = if v_in < 0.0 { v_in / self.r_in } else { 0.0 };
-        let i_f = self.v_out / self.r_f;
-        let i_c = i_in + i_f;
-        let dv_dt = -i_c / self.c_f;
-        self.v_out += dv_dt * self.dt;
+    /// Processes one Rogowski coil voltage sample and returns the estimated DC average current.
+    pub fn update(&mut self, v_coil: f64) -> f64 {
+        // 1. Bipolar leaky integration
+        self.integrator = self.alpha * self.integrator + v_coil * self.dt_over_m;
 
-        // Clamp the output voltage to the rail voltage
-        // Unipolar output cannot go below 0V GND
-        self.v_out = self.v_out.clamp(0.0, self.v_rail);
+        // 2. Baseline restoration (shift 1-period rolling minimum back to 0 A)
+        self.period_buf[self.idx] = self.integrator;
+        let baseline = self.period_buf.iter().copied().fold(f64::INFINITY, f64::min);
+        let i_restored = self.integrator - baseline;
 
-        self.v_out
+        // 3. O(1) rolling moving average over one PWM period
+        self.avg_sum -= self.avg_buf[self.idx];
+        self.avg_buf[self.idx] = i_restored;
+        self.avg_sum += i_restored;
+
+        self.idx = (self.idx + 1) % self.period_buf.len();
+
+        self.avg_sum / (self.avg_buf.len() as f64)
     }
 }
 
-// Generates a 2 kHz, 5% duty cycle weld current pulse train with finite rise/fall time
-fn generate_weld_current(t: f64, weld_active: bool, peak_amps: f64) -> f64 {
-    if !weld_active {
-        return 0.0;
-    }
+fn generate_weld_current(t: f64, peak_amps: f64) -> f64 {
     let period = 1.0 / FREQUENCY;      // 500 µs
-    let pulse_width = period * 0.05;   // 25 µs (5% duty cycle)
+    let pulse_width = period * DUTY_CYCLE;
     let edge_time = 2.0e-6;            // 2 µs switching transition
-    let phase_time = t % period;
+    let phase_time = (t - WELD_ACTIVE_START) % period;
 
-    if phase_time < edge_time {
+    if t < WELD_ACTIVE_START || t > WELD_ACTIVE_END {
+        return 0.0; // No current outside the active weld window
+    }
+    else if phase_time <= edge_time {
         peak_amps * (phase_time / edge_time)
-    } else if phase_time < pulse_width {
+    } else if phase_time > edge_time  && phase_time < (pulse_width - edge_time) {
         peak_amps
-    } else if phase_time < pulse_width + edge_time {
-        peak_amps * (1.0 - (phase_time - pulse_width) / edge_time)
+    } else if phase_time < pulse_width {
+        peak_amps * ((pulse_width - phase_time) / edge_time)
     } else {
         0.0
     }
@@ -97,33 +111,37 @@ fn generate_weld_current(t: f64, weld_active: bool, peak_amps: f64) -> f64 {
 
 fn main() {
     let mut coil = RogowskiCoil::new(20.0, 50.0, SAMPLE_RATE);
-    let mut integrator = UnipolarIntegrator::new(SAMPLE_RATE, 15_000.0, 100_000.0, 100e-9, 5.0);
+    let mut estimator = RogowskiDcEstimator::new(SAMPLE_RATE, FREQUENCY, 63.662e-9, 0.01);
     let mut samples: Vec<f64> = Vec::with_capacity(NUM_SAMPLES);
+    let mut currents: Vec<f64> = Vec::with_capacity(NUM_SAMPLES);
     for i in 0..NUM_SAMPLES {
         let t = i as f64 / SAMPLE_RATE;
-        let weld_active = (WELD_ACTIVE_START..=WELD_ACTIVE_END).contains(&t); // Weld active between 5 ms and 40 ms
-        let current = generate_weld_current(t, weld_active, 1000.0); //
+        let current = generate_weld_current(t, PEAK_CURRENT);
         samples.push(coil.update(current));
+        currents.push(current);
     }
 
     let mut integrated: Vec<f64> = Vec::with_capacity(samples.len());
     let start = Instant::now();
     for val in &samples {
-        integrated.push(integrator.update(*val));
+        integrated.push(estimator.update(*val));
     }
     let end = Instant::now();
     let duration = end.duration_since(start);
     println!("Integration took: {:?} microseconds", duration.as_micros());
     println!("Time per sample: {:?} microseconds", duration.as_micros() as f64 / samples.len() as f64);
+    let high_count = currents[250..500].iter().filter(|&&i| i == PEAK_CURRENT).count();
+    println!("High samples per period: {high_count} / 250");
+
 
     let listener = TcpListener::bind("127.0.0.1:7878").unwrap();
     for stream in listener.incoming() {
         let mut stream = stream.unwrap();
-        handle_connection(&mut stream, &samples, &integrated);
+        handle_connection(&mut stream, &currents, &samples, &integrated);
     }
 }
 
-fn handle_connection(mut stream: &std::net::TcpStream, data: &Vec<f64>, integrated: &Vec<f64>) {
+fn handle_connection(mut stream: &std::net::TcpStream, currents: &Vec<f64>, data: &Vec<f64>, integrated: &Vec<f64>) {
     let buf_reader = BufReader::new(stream);
     let http_request: String = buf_reader
         .lines()
@@ -144,14 +162,17 @@ fn handle_connection(mut stream: &std::net::TcpStream, data: &Vec<f64>, integrat
         let items: Vec<String> = data
             .iter()
             .zip(integrated.iter())
-            .map(|(v, r)| {
+            .zip(currents.iter())
+            .map(|((v, r), c)| (v, r, c))
+            .map(|(v, r, c)| {
                 let current_index = index;
                 index += 1;
                 format!(
-                    r#"{{"t":"{}","v":{},"r":{}}}"#,
+                    r#"{{"t":"{}","v":{},"r":{},"c":{}}}"#,
                     current_index,
                     v,
-                    r
+                    r,
+                    c
                 )
             })
             .collect();

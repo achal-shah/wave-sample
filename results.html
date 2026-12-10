@@ -20,8 +20,12 @@ It uses Chart.js to render a line graph of the distance readings over time.
 </head>
 <body>
     <div class="header">
-        <h2>Rogowski Output</h2>
+        <h2>Current</h2>
         <span id="parameters">ARGS_HERE</span>
+    </div>
+    <canvas id="current"></canvas>
+    <div class="header">
+        <h2>Rogowski Output</h2>
     </div>
     <canvas id="chart"></canvas>
     <div class="header">
@@ -39,6 +43,26 @@ It uses Chart.js to render a line graph of the distance readings over time.
                     label: 'Data Value',
                     data: [],
                     borderColor: '#0284c7',
+                    borderWidth: 1,
+                    tension: 0.2,
+                    fill: false
+                }]
+            },
+            options: {
+                animation: false, // Prevents jitter on live updates
+                scales: { y: { beginAtZero: true } }
+            }
+        });
+
+        const currentCtx = document.getElementById('current').getContext('2d');
+        const currentChart = new Chart(currentCtx, {
+            type: 'line',
+            data: {
+                labels: [],
+                datasets: [{
+                    label: 'Current Value',
+                    data: [],
+                    borderColor: '#f97316',
                     borderWidth: 1,
                     tension: 0.2,
                     fill: false
@@ -79,43 +103,15 @@ It uses Chart.js to render a line graph of the distance readings over time.
                 chart.data.datasets[0].data = points.map(p => p.v);
                 chart.update();
 
+                currentChart.data.labels = points.map(p => p.t);
+                currentChart.data.datasets[0].data = points.map(p => p.c);
+                currentChart.update();
+
                 integratedChart.data.labels = points.map(p => p.t);
                 integratedChart.data.datasets[0].data = points.map(p => p.r);
                 integratedChart.update();
 
                 lastReading = points.findIndex(p => p.v == 0);
-            } catch (e) {
-                console.error('Fetch failed:', e);
-            }
-        }
-
-        async function updateLast() {
-            try {
-                const res = await fetch('/last');
-                const last = await res.json();
-
-                lastReading = chart.data.datasets[0].data.findIndex(p => p == 0);
-
-                if (lastReading == -1) {
-                    chart.data.labels.shift();
-                    chart.data.datasets[0].data.shift();
-                    chart.data.labels.push(last.t);
-                    chart.data.datasets[0].data.push(last.v);
-
-                    reliabilityChart.data.labels.shift();
-                    reliabilityChart.data.datasets[0].data.shift();
-                    reliabilityChart.data.labels.push(last.t);
-                    reliabilityChart.data.datasets[0].data.push(last.r);
-                }
-                else {
-                    chart.data.labels[lastReading] = last.t;
-                    chart.data.datasets[0].data[lastReading] = last.v;
-                    reliabilityChart.data.labels[lastReading] = last.t;
-                    reliabilityChart.data.datasets[0].data[lastReading] = last.r;
-                }
-                document.getElementById('latest').textContent = `${last.v} mm`;
-                chart.update();
-                reliabilityChart.update();
             } catch (e) {
                 console.error('Fetch failed:', e);
             }
